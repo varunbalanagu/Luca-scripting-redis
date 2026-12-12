@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redis Rate Limiter</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, system-ui, sans-serif; }
+    body { margin: 0; background: #0b1220; color: #e5edf7; }
+    main { max-width: 860px; margin: 0 auto; padding: 48px 24px; }
+    h1 { margin-bottom: 8px; }
+    .subtitle { color: #96a9c3; margin-bottom: 32px; }
+    .card { background: #151f31; border: 1px solid #27374d; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+    label { display: block; margin-bottom: 8px; color: #b9c8da; }
+    input { width: 100%; box-sizing: border-box; border: 1px solid #344963; border-radius: 8px; padding: 10px; background: #0d1524; color: white; }
+    .row { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
+    button { border: 0; border-radius: 8px; padding: 10px 16px; background: #2f81f7; color: white; cursor: pointer; }
+    button.secondary { background: #334155; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #090f1a; padding: 16px; border-radius: 8px; min-height: 20px; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .stat { background: #0d1524; border-radius: 8px; padding: 14px; }
+    .stat strong { display: block; font-size: 1.4rem; margin-top: 6px; }
+    .muted, .stat span { color: #96a9c3; }
+    .meter { height: 8px; background: #26364c; border-radius: 99px; overflow: hidden; margin-top: 14px; }
+    .meter-fill { width: 0; height: 100%; background: #35c98b; transition: width .25s ease; }
+    .flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 16px; }
+    .flow-step { border: 1px solid #344963; border-radius: 8px; padding: 12px; color: #96a9c3; font-size: .9rem; }
+    .flow-step.active { border-color: #35c98b; color: #e5edf7; background: #123026; }
+    .flow-step b { display: block; margin-bottom: 6px; color: inherit; }
+    .lua-steps { margin: 16px 0 0; padding-left: 24px; color: #b9c8da; }
+    .lua-steps li { padding: 5px 0; }
+    code { color: #8fc7ff; }
+    @media (max-width: 650px) {
+      .stats { grid-template-columns: 1fr; }
+      .flow { grid-template-columns: 1fr; }
+      .row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Redis Distributed Rate Limiter</h1>
+    <p class="subtitle">Sliding Window Log API running with Redis Lua scripting</p>
+
+    <section class="card">
+      <label for="apiKey">API key</label>
+      <div class="row">
+        <input id="apiKey" value="demo-key">
+        <button id="statusButton" type="button">Check status</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <button id="requestButton" type="button">Send protected request</button>
+        <button id="resetButton" class="secondary" type="button">Reset limit</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <label>Live rate-limit status</label>
+      <div class="stats">
+        <div class="stat"><span>Requests in window</span><strong id="count">—</strong></div>
+        <div class="stat"><span>Requests remaining</span><strong id="remaining">—</strong></div>
+        <div class="stat"><span>Limit per minute</span><strong id="limit">—</strong></div>
+      </div>
+      <div class="meter" aria-label="Rate limit usage"><div id="meterFill" class="meter-fill"></div></div>
+      <p class="muted" id="resetAt">Check status to load current Redis state.</p>
+      <p class="muted" id="statusMessage" role="status">Waiting for Redis status…</p>
+    </section>
+
+    <section class="card">
+      <label>What happens in the backend</label>
+      <p class="muted">Lua runs atomically inside Redis; these steps show the request path and decision.</p>
+      <div class="flow" aria-label="Rate limiting request flow">
+        <div class="flow-step"><b>1 · API</b>POST /api/data</div>
+        <div class="flow-step"><b>2 · Spring</b>RateLimiterService</div>
+        <div class="flow-step"><b>3 · Redis Lua</b>One atomic decision</div>
+        <div class="flow-step"><b>4 · Redis data</b>Sorted Set + config Hash</div>
+        <div class="flow-step"><b>5 · Response</b>200 allowed / 429 limited</div>
+      </div>
+      <ol class="lua-steps">
+        <li><code>HGET</code> reads this API key's limit from the Redis configuration Hash (or uses the default).</li>
+        <li><code>ZREMRANGEBYSCORE</code> removes request timestamps older than the 60-second window.</li>
+        <li><code>ZCARD</code> counts the remaining timestamps in the Sorted Set.</li>
+        <li>If below the limit, <code>ZADD</code> records this request; otherwise Lua denies it and Spring returns HTTP 429.</li>
+        <li>The script sets key expiry and returns the decision and updated counters as one atomic Redis operation.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <label>Response</label>
+      <pre id="output">Ready</pre>
+    </section>
+  </main>
+
+  <script>
+    const apiKey = () => document.querySelector("#apiKey").value.trim();
+    const output = document.querySelector("#output");
+    const requestButton = document.querySelector("#requestButton");
+    const steps = [...document.querySelectorAll(".flow-step")];
+
+    function showStatus(status) {
+      document.querySelector("#count").textContent = status.currentRequests;
+      document.querySelector("#remaining").textContent = status.remaining;
+      document.querySelector("#limit").textContent = status.limit;
+      const used = Math.min(100, status.limit ? status.currentRequests / status.limit * 100 : 0);
+      document.querySelector("#meterFill").style.width = `${used}%`;
+      document.querySelector("#meterFill").style.background = used >= 100 ? "#ff6b6b" : "#35c98b";
+      document.querySelector("#resetAt").textContent =
+        `Window resets at ${new Date(status.resetTime).toLocaleTimeString()}`;
+      document.querySelector("#statusMessage").textContent =
+        `Live from Redis · updated ${new Date().toLocaleTimeString()}`;
+    }
+
+    async function call(url, options = {}) {
+      requestButton.disabled = true;
+      steps.forEach(step => step.classList.add("active"));
+      output.textContent = "Processing request…";
+      try {
+        const response = await fetch(url, options);
+        const text = await response.text();
+        let data;
+        try { data = JSON.parse(text); } catch { data = text; }
+        const headers = Object.fromEntries([...response.headers.entries()]
+          .filter(([name]) => name.startsWith("x-ratelimit")));
+        output.textContent = `HTTP ${response.status}\n` +
+          (Object.keys(headers).length ? JSON.stringify(headers, null, 2) + "\n" : "") +
+          (typeof data === "string" ? data : JSON.stringify(data, null, 2));
+        if (url === "/api/data" && data && typeof data === "object") {
+          showStatus({
+            currentRequests: data.currentRequests,
+            remaining: data.remaining,
+            limit: data.limit,
+            resetTime: data.resetTime
+          });
+        } else if (url.includes("/rate-limit/reset/")) {
+          await refreshStatus();
+        } else if (url.includes("/rate-limit/status/") && data && typeof data === "object") {
+          showStatus(data);
+        }
+      } catch (error) {
+        steps.forEach(step => step.classList.remove("active"));
+        output.textContent = `Request failed: ${error.message}`;
+      } finally {
+        requestButton.disabled = false;
+      }
+    }
+
+    async function refreshStatus() {
+      const response = await fetch(`/api/rate-limit/status/${encodeURIComponent(apiKey())}`);
+      if (!response.ok) throw new Error(`Status request failed: HTTP ${response.status}`);
+      showStatus(await response.json());
+    }
+
+    document.querySelector("#statusButton").addEventListener("click",
+      () => call(`/api/rate-limit/status/${encodeURIComponent(apiKey())}`));
+    document.querySelector("#requestButton").addEventListener("click",
+      () => call("/api/data", { method: "POST", headers: { "X-API-Key": apiKey() } }));
+    document.querySelector("#resetButton").addEventListener("click",
+      () => call(`/api/rate-limit/reset/${encodeURIComponent(apiKey())}`, { method: "DELETE" }));
+
+    refreshStatus().catch(error => {
+      output.textContent = `Could not load initial status: ${error.message}`;
+      document.querySelector("#statusMessage").textContent = error.message;
+    });
+    window.setInterval(() => {
+      if (!requestButton.disabled) {
+        refreshStatus().catch(error => {
+          document.querySelector("#statusMessage").textContent =
+            `Live status unavailable: ${error.message}`;
+        });
+      }
+    }, 2000);
+  </script>
+</body>
+</html>
